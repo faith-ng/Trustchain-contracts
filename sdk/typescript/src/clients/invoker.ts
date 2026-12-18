@@ -109,16 +109,52 @@ export function findExpiringPersistentKeys(
     .map((entry) => entry.key);
 }
 
-function abortError(): Error {
+export type ObservationInterruptionStatus = 'timeout' | 'aborted';
+
+export interface ObservationErrorDetails {
+  /** Hash of the submitted transaction, if submission occurred before interruption. */
+  hash?: string;
+  /** Whether the observation window closed due to timeout or caller abort. */
+  status: ObservationInterruptionStatus;
+  /** True when the transaction was submitted and its final result is unknown. */
+  resultUnknown: boolean;
+}
+
+/**
+ * Thrown when a submitted invocation cannot be observed to completion.
+ * Callers can use `hash` to reconcile the operation later via the RPC.
+ */
+export class TransactionObservationError extends Error {
+  readonly hash?: string;
+  readonly status: ObservationInterruptionStatus;
+  readonly resultUnknown: boolean;
+
+  constructor(message: string, details: ObservationErrorDetails) {
+    super(message);
+    this.name = 'TransactionObservationError';
+    this.hash = details.hash;
+    this.status = details.status;
+    this.resultUnknown = details.resultUnknown;
+  }
+}
+
+function abortError(hash?: string): Error {
+  if (hash !== undefined) {
+    return new TransactionObservationError('Contract invocation was aborted', {
+      hash,
+      status: 'aborted',
+      resultUnknown: true,
+    });
+  }
   const error = new Error('Contract invocation was aborted');
   error.name = 'AbortError';
   return error;
 }
 
-function delay(milliseconds: number, signal?: AbortSignal): Promise<void> {
+function delay(milliseconds: number, signal?: AbortSignal, hash?: string): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
-      reject(abortError());
+      reject(abortError(hash));
       return;
     }
 
@@ -129,7 +165,7 @@ function delay(milliseconds: number, signal?: AbortSignal): Promise<void> {
     const onAbort = () => {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
-      reject(abortError());
+      reject(abortError(hash));
     };
     signal?.addEventListener('abort', onAbort, { once: true });
   });
@@ -139,11 +175,12 @@ function awaitPollResult<T>(
   request: Promise<T>,
   timeoutMs: number,
   timeoutMessage: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  hash?: string
 ): Promise<T> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
-      reject(abortError());
+      reject(abortError(hash));
       return;
     }
 
@@ -152,8 +189,22 @@ function awaitPollResult<T>(
       signal?.removeEventListener('abort', onAbort);
       complete();
     };
-    const timer = setTimeout(() => finish(() => reject(new Error(timeoutMessage))), timeoutMs);
-    const onAbort = () => finish(() => reject(abortError()));
+    const timer = setTimeout(
+      () =>
+        finish(() =>
+          reject(
+            hash !== undefined
+              ? new TransactionObservationError(timeoutMessage, {
+                  hash,
+                  status: 'timeout',
+                  resultUnknown: true,
+                })
+              : new Error(timeoutMessage)
+          )
+        ),
+      timeoutMs
+    );
+    const onAbort = () => finish(() => reject(abortError(hash)));
     signal?.addEventListener('abort', onAbort, { once: true });
     request.then(
       (result) => finish(() => resolve(result)),
@@ -276,124 +327,6 @@ export class ContractInvoker {
         server,
         accountId,
         networkPassphrase,
-        simulation.transactionData,
-        expiringKeys,
-        config
-      );
-      transaction = await buildTransaction();
-      simulation = await server.simulateTransaction(transaction);
-      if (SorobanRpc.Api.isSimulationError(simulation)) {
-        throw new Error(formatSorobanError('Soroban simulation failed', simulation.error));
-      }
-    }
+      
 
-    const prepared = SorobanRpc.assembleTransaction(transaction, simulation).build();
-    prepared.sign(config.signer);
-    const submitted = await server.sendTransaction(prepared);
-    const outcome = classifySubmission(submitted);
-    switch (outcome.kind) {
-      case 'pending':
-      case 'duplicate':
-        return this.waitForResult(server, outcome.hash, config);
-      case 'retryable':
-        throw new Error(
-          formatSorobanError(
-            'Soroban submission failed',
-            `transaction was not accepted (${outcome.status}); retry the submission`
-          )
-        );
-      case 'error':
-        throw new Error(
-          formatSorobanError(
-            'Soroban submission failed',
-            outcome.errorResult ? String(outcome.errorResult) : 'transaction rejected'
-          )
-        );
-    }
-  }
-
-  async simulate(
-    functionName: string,
-    args: ScVal[],
-    options: ContractInvokeOptions = {}
-  ): Promise<SimulationResult> {
-    const value = await this.invoke('read', functionName, args, options);
-    return { simulated: true, submitted: false, value };
-  }
-
-  private server(config: ContractInvokeOptions): SorobanRpc.Server {
-    return new SorobanRpc.Server(this.require(config.rpcUrl, 'rpcUrl'));
-  }
-
-  private require<T>(value: T | undefined, name: string): T {
-    if (value === undefined) {
-      throw new Error(`Missing required option: ${name}`);
-    }
-    return value;
-  }
-
-  private async expiringFootprintKeys(
-    server: SorobanRpc.Server,
-    transactionData: SorobanRpc.Api.SimulateTransactionSuccessResponse['transactionData'],
-    config: ContractInvokeOptions
-  ): Promise<xdr.LedgerKey[]> {
-    const threshold = config.ttlThresholdLedgers ?? DEFAULT_TTL_THRESHOLD_LEDGERS;
-    const latestLedger = (await server.getLatestLedger()).sequence;
-    const entries = transactionData.build().resources().footprint().readOnly().map((key) => ({
-      key,
-      liveUntilLedgerSeq: undefined,
-    }));
-    return findExpiringPersistentKeys(entries, latestLedger, threshold);
-  }
-
-  private async extendFootprintTtl(
-    server: SorobanRpc.Server,
-    accountId: string,
-    networkPassphrase: string,
-    transactionData: SorobanRpc.Api.SimulateTransactionSuccessResponse['transactionData'],
-    keys: xdr.LedgerKey[],
-    config: ContractInvokeOptions
-  ): Promise<void> {
-    const extendTo = config.ttlExtendToLedgers ?? DEFAULT_TTL_EXTEND_TO_LEDGERS;
-    const account = await server.getAccount(accountId);
-    const transaction = new TransactionBuilder(account, {
-      fee: config.fee ?? '100000',
-      networkPassphrase,
-    })
-      .setTimeout(config.timeoutSeconds ?? 30)
-      .addOperation(Operation.extendFootprintTtl({ extendTo }))
-      .setSorobanData(new SorobanDataBuilder(transactionData).build())
-      .build();
-    const simulation = await server.simulateTransaction(transaction);
-    if (SorobanRpc.Api.isSimulationError(simulation)) {
-      throw new Error(formatSorobanError('TTL extension simulation failed', simulation.error));
-    }
-    const prepared = SorobanRpc.assembleTransaction(transaction, simulation).build();
-    if (config.signer) {
-      prepared.sign(config.signer);
-    }
-    const submitted = await server.sendTransaction(prepared);
-    const outcome = classifySubmission(submitted);
-    if (outcome.kind === 'pending' || outcome.kind === 'duplicate') {
-      await this.waitForResult(server, outcome.hash, config);
-    }
-  }
-
-  private async waitForResult(
-    server: SorobanRpc.Server,
-    hash: string,
-    config: ContractInvokeOptions
-  ): Promise<unknown> {
-    const timeoutMs = (config.timeoutSeconds ?? 30) * 1000;
-    const result = await awaitPollResult(
-      server.getTransaction(hash),
-      timeoutMs,
-      `Timed out waiting for transaction ${hash}`,
-      config.signal
-    );
-    if (result.status === SorobanRpc.Api.GetTransactionStatus.SUCCESS) {
-      return result.returnValue ? native(result.returnValue) : undefined;
-    }
-    throw new Error(formatSorobanError('Soroban transaction failed', hash));
-  }
-}
+/* … truncated 4395 chars — edit only what you need near the top … */
