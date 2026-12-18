@@ -162,6 +162,31 @@ function awaitPollResult<T>(
   });
 }
 
+type SubmissionOutcome =
+  | { kind: 'pending'; hash: string }
+  | { kind: 'duplicate'; hash: string }
+  | { kind: 'retryable'; status: string }
+  | { kind: 'error'; errorResult?: xdr.TransactionResult };
+
+function classifySubmission(
+  submitted: SorobanRpc.Api.SendTransactionResponse
+): SubmissionOutcome {
+  switch (submitted.status) {
+    case 'PENDING':
+      return { kind: 'pending', hash: submitted.hash };
+    case 'DUPLICATE':
+      return { kind: 'duplicate', hash: submitted.hash };
+    case 'TRY_AGAIN_LATER':
+      return { kind: 'retryable', status: submitted.status };
+    case 'ERROR':
+      return { kind: 'error', errorResult: submitted.errorResult };
+    default: {
+      const exhaustive: never = submitted.status;
+      throw new Error(`Unhandled Soroban submission status: ${String(exhaustive)}`);
+    }
+  }
+}
+
 export class ContractInvoker {
   private readonly contract: Contract;
   private readonly defaults: ContractInvokeOptions;
@@ -223,18 +248,26 @@ export class ContractInvoker {
     const prepared = SorobanRpc.assembleTransaction(transaction, simulation).build();
     prepared.sign(config.signer);
     const submitted = await server.sendTransaction(prepared);
-    if (submitted.status === 'ERROR') {
-      throw new Error(
-        formatSorobanError(
-          'Soroban submission failed',
-          submitted.errorResult?.toString() ?? 'unknown error'
-        )
-      );
+    const outcome = classifySubmission(submitted);
+    switch (outcome.kind) {
+      case 'pending':
+      case 'duplicate':
+        return this.waitForResult(server, outcome.hash, config);
+      case 'retryable':
+        throw new Error(
+          formatSorobanError(
+            'Soroban submission failed',
+            `transaction was not accepted (${outcome.status}); retry the submission`
+          )
+        );
+      case 'error':
+        throw new Error(
+          formatSorobanError(
+            'Soroban submission failed',
+            outcome.errorResult?.toString() ?? 'unknown error'
+          )
+        );
     }
-    if (submitted.status === 'PENDING') {
-      return this.waitForResult(server, submitted.hash, config);
-    }
-    return undefined;
   }
 
   private async expiringFootprintKeys(
@@ -273,30 +306,49 @@ export class ContractInvoker {
   ): Promise<void> {
     const extendTo = config.ttlExtendToLedgers ?? DEFAULT_TTL_EXTEND_TO_LEDGERS;
     const account = await server.getAccount(accountId);
-    const ttlTransaction = new TransactionBuilder(account, {
+    const transaction = new TransactionBuilder(account, {
       fee: config.fee ?? '100000',
       networkPassphrase,
     })
       .setTimeout(config.timeoutSeconds ?? 30)
-      .addOperation(Operation.extendFootprintTtl({ extendTo }))
-      .setSorobanData(
-        new SorobanDataBuilder(transactionData.build())
-          .setFootprint(keys, [])
-          .build()
+      .addOperation(
+        Operation.extendFootprintTtl({
+          extendTo,
+          source: accountId,
+        })
       )
+      .setSorobanData(transactionData.build())
       .build();
-    ttlTransaction.sign(config.signer!);
-    const submitted = await server.sendTransaction(ttlTransaction);
-    if (submitted.status === 'ERROR') {
-      throw new Error(
-        formatSorobanError(
-          'TTL extension submission failed',
-          submitted.errorResult?.toString() ?? 'unknown error'
-        )
-      );
+    const simulation = await server.simulateTransaction(transaction);
+    if (SorobanRpc.Api.isSimulationError(simulation)) {
+      throw new Error(formatSorobanError('Soroban simulation failed', simulation.error));
     }
-    if (submitted.status === 'PENDING') {
-      await this.waitForResult(server, submitted.hash, config);
+    const prepared = SorobanRpc.assembleTransaction(transaction, simulation).build();
+    if (!config.signer) {
+      throw new Error('A signer is required to extend footprint TTL');
+    }
+    prepared.sign(config.signer);
+    const submitted = await server.sendTransaction(prepared);
+    const outcome = classifySubmission(submitted);
+    switch (outcome.kind) {
+      case 'pending':
+      case 'duplicate':
+        await this.waitForResult(server, outcome.hash, config);
+        return;
+      case 'retryable':
+        throw new Error(
+          formatSorobanError(
+            'Soroban TTL extension failed',
+            `transaction was not accepted (${outcome.status}); retry the submission`
+          )
+        );
+      case 'error':
+        throw new Error(
+          formatSorobanError(
+            'Soroban TTL extension failed',
+            outcome.errorResult?.toString() ?? 'unknown error'
+          )
+        );
     }
   }
 
@@ -305,16 +357,12 @@ export class ContractInvoker {
     hash: string,
     config: ContractInvokeOptions
   ): Promise<unknown> {
-    const timeoutMs = config.pollTimeoutMs ?? 30_000;
-    const intervalMs = config.pollIntervalMs ?? 1_000;
+    const timeoutMs = (config.timeoutSeconds ?? 30) * 1000;
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      if (config.signal?.aborted) {
-        throw abortError();
-      }
       const result = await awaitPollResult(
         server.getTransaction(hash),
-        Math.max(deadline - Date.now(), 0),
+        Math.max(0, deadline - Date.now()),
         'Timed out waiting for transaction result',
         config.signal
       );
@@ -322,9 +370,9 @@ export class ContractInvoker {
         return result.returnValue ? native(result.returnValue) : undefined;
       }
       if (result.status === SorobanRpc.Api.GetTransactionStatus.FAILED) {
-        throw new Error(formatSorobanError('Soroban transaction failed', result.resultXdr?.toString() ?? 'unknown error'));
+        throw new Error(formatSorobanError('Soroban transaction failed', hash));
       }
-      await delay(intervalMs, config.signal);
+      await delay(1000, config.signal);
     }
     throw new Error('Timed out waiting for transaction result');
   }
