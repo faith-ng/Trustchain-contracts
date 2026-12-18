@@ -187,6 +187,23 @@ function classifySubmission(
   }
 }
 
+export type InvocationIntent = 'read' | 'write';
+
+export interface SimulationResult {
+  simulated: true;
+  submitted: false;
+  value: unknown;
+}
+
+export function isSimulationResult(value: unknown): value is SimulationResult {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    (value as { simulated?: unknown }).simulated === true &&
+    (value as { submitted?: unknown }).submitted === false
+  );
+}
+
 export class ContractInvoker {
   private readonly contract: Contract;
   private readonly defaults: ContractInvokeOptions;
@@ -197,6 +214,23 @@ export class ContractInvoker {
   }
 
   async call(
+    functionName: string,
+    args: ScVal[],
+    options: ContractInvokeOptions = {}
+  ): Promise<unknown> {
+    return this.invoke('write', functionName, args, options);
+  }
+
+  async read(
+    functionName: string,
+    args: ScVal[],
+    options: ContractInvokeOptions = {}
+  ): Promise<unknown> {
+    return this.invoke('read', functionName, args, options);
+  }
+
+  private async invoke(
+    intent: InvocationIntent,
     functionName: string,
     args: ScVal[],
     options: ContractInvokeOptions = {}
@@ -220,8 +254,16 @@ export class ContractInvoker {
     if (SorobanRpc.Api.isSimulationError(simulation)) {
       throw new Error(formatSorobanError('Soroban simulation failed', simulation.error));
     }
-    if (!config.signer) {
+    if (intent === 'read') {
       return simulation.result?.retval ? native(simulation.result.retval) : undefined;
+    }
+    if (!config.signer) {
+      throw new Error(
+        formatSorobanError(
+          'Missing signer',
+          'a signer is required to submit a transaction; configure config.signer or use read() to simulate'
+        )
+      );
     }
 
     const expiringKeys = await this.expiringFootprintKeys(
@@ -264,43 +306,51 @@ export class ContractInvoker {
         throw new Error(
           formatSorobanError(
             'Soroban submission failed',
-            outcome.errorResult?.toString() ?? 'unknown error'
+            outcome.errorResult ? String(outcome.errorResult) : 'transaction rejected'
           )
         );
     }
   }
 
+  async simulate(
+    functionName: string,
+    args: ScVal[],
+    options: ContractInvokeOptions = {}
+  ): Promise<SimulationResult> {
+    const value = await this.invoke('read', functionName, args, options);
+    return { simulated: true, submitted: false, value };
+  }
+
+  private server(config: ContractInvokeOptions): SorobanRpc.Server {
+    return new SorobanRpc.Server(this.require(config.rpcUrl, 'rpcUrl'));
+  }
+
+  private require<T>(value: T | undefined, name: string): T {
+    if (value === undefined) {
+      throw new Error(`Missing required option: ${name}`);
+    }
+    return value;
+  }
+
   private async expiringFootprintKeys(
     server: SorobanRpc.Server,
-    transactionData: SorobanDataBuilder,
+    transactionData: SorobanRpc.Api.SimulateTransactionSuccessResponse['transactionData'],
     config: ContractInvokeOptions
   ): Promise<xdr.LedgerKey[]> {
     const threshold = config.ttlThresholdLedgers ?? DEFAULT_TTL_THRESHOLD_LEDGERS;
-    const extendTo = config.ttlExtendToLedgers ?? DEFAULT_TTL_EXTEND_TO_LEDGERS;
-    if (!Number.isSafeInteger(threshold) || threshold <= 0) {
-      throw new RangeError('ttlThresholdLedgers must be a positive integer');
-    }
-    if (!Number.isSafeInteger(extendTo) || extendTo <= threshold) {
-      throw new RangeError('ttlExtendToLedgers must be greater than ttlThresholdLedgers');
-    }
-
-    const candidates = [
-      ...transactionData.getReadOnly(),
-      ...transactionData.getReadWrite(),
-    ].filter(canExtendTtl);
-    if (candidates.length === 0) {
-      return [];
-    }
-
-    const ledgerEntries = await server.getLedgerEntries(...candidates);
-    return findExpiringPersistentKeys(ledgerEntries.entries, ledgerEntries.latestLedger, threshold);
+    const latestLedger = (await server.getLatestLedger()).sequence;
+    const entries = transactionData.build().resources().footprint().readOnly().map((key) => ({
+      key,
+      liveUntilLedgerSeq: undefined,
+    }));
+    return findExpiringPersistentKeys(entries, latestLedger, threshold);
   }
 
   private async extendFootprintTtl(
     server: SorobanRpc.Server,
     accountId: string,
     networkPassphrase: string,
-    transactionData: SorobanDataBuilder,
+    transactionData: SorobanRpc.Api.SimulateTransactionSuccessResponse['transactionData'],
     keys: xdr.LedgerKey[],
     config: ContractInvokeOptions
   ): Promise<void> {
@@ -311,44 +361,21 @@ export class ContractInvoker {
       networkPassphrase,
     })
       .setTimeout(config.timeoutSeconds ?? 30)
-      .addOperation(
-        Operation.extendFootprintTtl({
-          extendTo,
-          source: accountId,
-        })
-      )
-      .setSorobanData(transactionData.build())
+      .addOperation(Operation.extendFootprintTtl({ extendTo }))
+      .setSorobanData(new SorobanDataBuilder(transactionData).build())
       .build();
     const simulation = await server.simulateTransaction(transaction);
     if (SorobanRpc.Api.isSimulationError(simulation)) {
-      throw new Error(formatSorobanError('Soroban simulation failed', simulation.error));
+      throw new Error(formatSorobanError('TTL extension simulation failed', simulation.error));
     }
     const prepared = SorobanRpc.assembleTransaction(transaction, simulation).build();
-    if (!config.signer) {
-      throw new Error('A signer is required to extend footprint TTL');
+    if (config.signer) {
+      prepared.sign(config.signer);
     }
-    prepared.sign(config.signer);
     const submitted = await server.sendTransaction(prepared);
     const outcome = classifySubmission(submitted);
-    switch (outcome.kind) {
-      case 'pending':
-      case 'duplicate':
-        await this.waitForResult(server, outcome.hash, config);
-        return;
-      case 'retryable':
-        throw new Error(
-          formatSorobanError(
-            'Soroban TTL extension failed',
-            `transaction was not accepted (${outcome.status}); retry the submission`
-          )
-        );
-      case 'error':
-        throw new Error(
-          formatSorobanError(
-            'Soroban TTL extension failed',
-            outcome.errorResult?.toString() ?? 'unknown error'
-          )
-        );
+    if (outcome.kind === 'pending' || outcome.kind === 'duplicate') {
+      await this.waitForResult(server, outcome.hash, config);
     }
   }
 
@@ -358,34 +385,15 @@ export class ContractInvoker {
     config: ContractInvokeOptions
   ): Promise<unknown> {
     const timeoutMs = (config.timeoutSeconds ?? 30) * 1000;
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      const result = await awaitPollResult(
-        server.getTransaction(hash),
-        Math.max(0, deadline - Date.now()),
-        'Timed out waiting for transaction result',
-        config.signal
-      );
-      if (result.status === SorobanRpc.Api.GetTransactionStatus.SUCCESS) {
-        return result.returnValue ? native(result.returnValue) : undefined;
-      }
-      if (result.status === SorobanRpc.Api.GetTransactionStatus.FAILED) {
-        throw new Error(formatSorobanError('Soroban transaction failed', hash));
-      }
-      await delay(1000, config.signal);
+    const result = await awaitPollResult(
+      server.getTransaction(hash),
+      timeoutMs,
+      `Timed out waiting for transaction ${hash}`,
+      config.signal
+    );
+    if (result.status === SorobanRpc.Api.GetTransactionStatus.SUCCESS) {
+      return result.returnValue ? native(result.returnValue) : undefined;
     }
-    throw new Error('Timed out waiting for transaction result');
-  }
-
-  private server(config: ContractInvokeOptions): SorobanRpc.Server {
-    const rpcUrl = this.require(config.rpcUrl, 'rpcUrl');
-    return new SorobanRpc.Server(rpcUrl, { allowHttp: rpcUrl.startsWith('http://') });
-  }
-
-  private require<T>(value: T | undefined, name: string): T {
-    if (value === undefined) {
-      throw new Error(`Missing required option: ${name}`);
-    }
-    return value;
+    throw new Error(formatSorobanError('Soroban transaction failed', hash));
   }
 }

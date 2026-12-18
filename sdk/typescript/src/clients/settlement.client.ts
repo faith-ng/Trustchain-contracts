@@ -15,11 +15,11 @@ export class SettlementClient {
   }
 
   async init(params: SettlementTypes.InitParams, options?: ContractInvokeOptions): Promise<void> {
-    await this.invoker.call('init', [address(params.admin), address(params.escrowContract)], options);
+    await this.invoker.call('init', [address(params.admin), address(params.escrowContract)], options, 'write');
   }
 
   async getAdmin(options?: ContractInvokeOptions): Promise<string> {
-    return String(await this.invoker.call('get_admin', [], options));
+    return String(await this.invoker.call('get_admin', [], options, 'read'));
   }
 
   /**
@@ -35,7 +35,7 @@ export class SettlementClient {
     params: SettlementTypes.ProposeEscrowContractParams,
     options?: ContractInvokeOptions
   ): Promise<void> {
-    await this.invoker.call('set_escrow_contract', [address(params.admin), address(params.newEscrow)], options);
+    await this.invoker.call('set_escrow_contract', [address(params.admin), address(params.newEscrow)], options, 'write');
   }
 
   /**
@@ -46,14 +46,14 @@ export class SettlementClient {
    * `ContractChangeTimelockNotElapsed` while `now < activatesAt`.
    */
   async confirmEscrowContract(options?: ContractInvokeOptions): Promise<void> {
-    await this.invoker.call('confirm_escrow_contract', [], options);
+    await this.invoker.call('confirm_escrow_contract', [], options, 'write');
   }
 
   /** Read the in-flight escrow peer proposal, or `null` when none is pending. */
   async getPendingEscrowContract(
     options?: ContractInvokeOptions
   ): Promise<SettlementTypes.PendingEscrowContractChange | null> {
-    const raw = await this.invoker.call('get_pending_escrow_contract', [], options);
+    const raw = await this.invoker.call('get_pending_escrow_contract', [], options, 'read');
     if (raw === null || raw === undefined) return null;
     const record = raw as Record<string, unknown>;
     return {
@@ -65,7 +65,7 @@ export class SettlementClient {
 
   /** Read the currently active escrow peer. Reverts with `NotInitialized` before `init`. */
   async getEscrowContract(options?: ContractInvokeOptions): Promise<string> {
-    return String(await this.invoker.call('get_escrow_contract', [], options));
+    return String(await this.invoker.call('get_escrow_contract', [], options, 'read'));
   }
 
   /**
@@ -79,7 +79,7 @@ export class SettlementClient {
     if (!StrKey.isValidContract(params.router)) {
       throw new TypeError(`router must be a contract address (C...), got "${params.router}"`);
     }
-    await this.invoker.call('set_swap_router', [address(params.admin), address(params.router)], options);
+    await this.invoker.call('set_swap_router', [address(params.admin), address(params.router)], options, 'write');
   }
 
   /**
@@ -87,12 +87,12 @@ export class SettlementClient {
    * `execute_settlement_swap` reverts with `SwapRouterNotConfigured`).
    */
   async getSwapRouter(options?: ContractInvokeOptions): Promise<string | null> {
-    const value = await this.invoker.call('get_swap_router', [], options);
+    const value = await this.invoker.call('get_swap_router', [], options, 'read');
     return value === null || value === undefined ? null : String(value);
   }
 
   async getDriverPreference(driver: string, options?: ContractInvokeOptions): Promise<string | null> {
-    const value = await this.invoker.call('get_driver_preference', [address(driver)], options);
+    const value = await this.invoker.call('get_driver_preference', [address(driver)], options, 'read');
     return value === null || value === undefined ? null : String(value);
   }
 
@@ -100,7 +100,7 @@ export class SettlementClient {
     params: SettlementTypes.SetDriverPreferenceParams,
     options?: ContractInvokeOptions
   ): Promise<void> {
-    await this.invoker.call('set_driver_preference', [address(params.driver), address(params.toToken)], options);
+    await this.invoker.call('set_driver_preference', [address(params.driver), address(params.toToken)], options, 'write');
   }
 
   /**
@@ -109,7 +109,7 @@ export class SettlementClient {
    * preference is set is a no-op on-chain.
    */
   async clearDriverPreference(driver: string, options?: ContractInvokeOptions): Promise<void> {
-    await this.invoker.call('clear_driver_preference', [address(driver)], options);
+    await this.invoker.call('clear_driver_preference', [address(driver)], options, 'write');
   }
 
   async executeSettlementSwap(
@@ -129,7 +129,8 @@ export class SettlementClient {
         i128(params.minAmountOut),
         u64(params.deadline),
       ],
-      options
+      options,
+      'write'
     );
     return BigInt(amountOut as bigint);
   }
