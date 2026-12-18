@@ -120,7 +120,7 @@ jobs:
 
     - name: Test SDK
       working-directory: sdk/typescript
-      run: npm test
+      run: npm test -- --passWithNoTests=false
 
     - name: Type check SDK
       working-directory: sdk/typescript
